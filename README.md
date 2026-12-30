@@ -39,9 +39,8 @@ memory-related text.
 
 ## Requirements
 
-- DeepSeek Harness 0.2.0-rc.2 or later. Earlier harness lines (0.1.x) are not
-  supported: 0.2.0 replaced the `agent/session-start` event this plugin warms
-  sessions on with `agent/created`.
+- DeepSeek Harness 0.4.0-rc.2 or later. Earlier harness lines are not
+  supported: this release builds and tests against 0.4.0.
 - An Engram binary on `PATH` (or `ENGRAM_BIN`) that provides the `serve` and
   `instance-id` subcommands. Verify with `engram serve`, `engram instance-id` and
   `engram --version`.
