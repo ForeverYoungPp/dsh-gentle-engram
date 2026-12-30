@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/ForeverYoungPp/dsh-gentle-engram/compare/v0.8.1...v0.9.0) (2026-12-30)
+
+
+### Features
+
+* align with Engram 3.9 and harden DSH integration ([b8d507b](https://github.com/ForeverYoungPp/dsh-gentle-engram/commit/b8d507b599848111cf3dd5f89b9070e1320212f8))
+
 ## [0.8.1](https://github.com/ForeverYoungPp/dsh-gentle-engram/compare/v0.8.0...v0.8.1) (2026-11-09)
 
 
