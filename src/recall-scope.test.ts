@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -26,6 +26,7 @@ interface Harness {
   readonly definitions: Map<string, ToolDefinition>
   readonly requests: string[]
   readonly methods: string[]
+  readonly bodies: Array<Record<string, unknown> | undefined>
   readonly client: tools.ToolDeps['client']
   readonly state: SessionState
 }
@@ -35,15 +36,22 @@ interface Harness {
  * whose header reports no working directory at all. `onRequest` replaces the
  * default successful stub, for tests that script the HTTP boundary.
  */
-function harness(headerCwd: string | null = '/repo', onRequest?: (path: string) => Promise<unknown>, registrationGate = false): Harness {
+function harness(
+  headerCwd: string | null = '/repo',
+  onRequest?: (path: string) => Promise<unknown>,
+  registrationGate = false,
+  ensureContract: () => Promise<void> = async () => {},
+): Harness {
   const requests: string[] = []
   const methods: string[] = []
+  const bodies: Array<Record<string, unknown> | undefined> = []
   const sessions = createSessionRegistry({ info() {}, warn() {} })
   const client: tools.ToolDeps['client'] = {
     baseUrl: 'http://127.0.0.1:7437',
     request: async <T>(path: string, options?: FetchOptions): Promise<T | null> => {
       requests.push(path)
       methods.push(options?.method ?? 'GET')
+      bodies.push(options?.body as Record<string, unknown> | undefined)
       if (onRequest !== undefined) return await onRequest(path) as T | null
       return null
     },
@@ -59,6 +67,7 @@ function harness(headerCwd: string | null = '/repo', onRequest?: (path: string) 
     config: resolveConfig(undefined),
     summarize: async () => null,
     startSession: async () => {},
+    ensureContract,
     // `registrationGate` mirrors the production wiring: the session row can only be
     // registered once the workspace has a resolved project (index.ts -> registration.ts).
     ensureRegistered: async (state: SessionState) => (registrationGate ? state.project?.kind === 'resolved' : true),
@@ -72,7 +81,7 @@ function harness(headerCwd: string | null = '/repo', onRequest?: (path: string) 
   // The registry reads only `id` and the live `session`; the fake supplies those
   // two fields, so the cast records that this file exercises the registry rather
   // than the harness's full `Agent`.
-  return { definitions, requests, methods, client, state: sessions.ensure(agent as unknown as Agent) }
+  return { definitions, requests, methods, bodies, client, state: sessions.ensure(agent as unknown as Agent) }
 }
 
 /** Invoke one registered definition the way the registry would. */
@@ -183,56 +192,6 @@ test('mem_list_projects lists every project without a project filter', async () 
   assert.equal(h.requests.length, 1)
   assert.equal(h.methods[0], 'GET')
   assert.equal(h.requests[0], '/projects')
-})
-
-test("mem_stats sends the session's resolved project by default", async () => {
-  const h = harness()
-  resolveTo(h.state, 'demo')
-  await call(h, 'mem_stats', {})
-  assert.equal(h.requests.length, 1)
-  assert.ok(h.requests[0]!.startsWith('/stats?'), `unexpected route: ${h.requests[0]}`)
-  const params = queryOf(h.requests[0]!)
-  assert.equal(params.get('project'), 'demo')
-  assert.equal(params.get('all_projects'), null)
-})
-
-test('mem_stats sends all_projects=true with no project when asked explicitly', async () => {
-  const h = harness()
-  // The widening must work in exactly the workspace where scoped recall cannot:
-  // project resolution ambiguous, so no session project is available.
-  failResolution(h.state)
-  await call(h, 'mem_stats', { all_projects: true })
-  assert.equal(h.requests.length, 1)
-  const params = queryOf(h.requests[0]!)
-  assert.equal(params.get('all_projects'), 'true')
-  assert.equal(params.get('project'), null)
-})
-
-test('mem_stats fails closed when the project is unresolved and issues no request', async () => {
-  const h = harness()
-  failResolution(h.state)
-  await assert.rejects(() => call(h, 'mem_stats', {}), FAIL_CLOSED)
-  assert.equal(h.requests.length, 0)
-})
-
-test("mem_timeline sends observation_id, before, after and the session's project", async () => {
-  const h = harness()
-  resolveTo(h.state, 'demo')
-  await call(h, 'mem_timeline', { observation_id: 670, before: 1, after: 2 })
-  assert.equal(h.requests.length, 1)
-  assert.ok(h.requests[0]!.startsWith('/timeline?'), `unexpected route: ${h.requests[0]}`)
-  const params = queryOf(h.requests[0]!)
-  assert.equal(params.get('observation_id'), '670')
-  assert.equal(params.get('before'), '1')
-  assert.equal(params.get('after'), '2')
-  assert.equal(params.get('project'), 'demo')
-})
-
-test('mem_timeline fails closed when the project is unresolved and issues no request', async () => {
-  const h = harness()
-  failResolution(h.state)
-  await assert.rejects(() => call(h, 'mem_timeline', { observation_id: 670 }), FAIL_CLOSED)
-  assert.equal(h.requests.length, 0)
 })
 
 test('mem_doctor fails closed when the project is unresolved and issues no request', async () => {
@@ -385,34 +344,6 @@ test('mem_current_project refuses a relative cwd and issues no request', async (
   assert.equal(h.requests.length, 0)
 })
 
-test('mem_delete sends DELETE /observations/<id>?hard=true when hard_delete is true', async () => {
-  const h = harness()
-  await call(h, 'mem_delete', { id: 42, expected_project: 'demo', hard_delete: true })
-  assert.deepEqual(h.methods, ['DELETE'])
-  assert.equal(h.requests.length, 1)
-  assert.equal(h.requests[0], '/observations/42?hard=true&expected_project=demo')
-})
-
-test('mem_delete omits hard when hard_delete is omitted', async () => {
-  const h = harness()
-  await call(h, 'mem_delete', { id: 42, expected_project: 'demo' })
-  assert.deepEqual(h.methods, ['DELETE'])
-  assert.equal(h.requests.length, 1)
-  assert.equal(h.requests[0], '/observations/42?expected_project=demo')
-})
-
-test('mem_delete surfaces a server error instead of reporting a deleted memory', async () => {
-  const h = harness('/repo', async () => {
-    throw new EngramHttpError('observation not found', 404, { error: 'observation not found' })
-  })
-  await assert.rejects(() => call(h, 'mem_delete', { id: 999_999_999, expected_project: 'demo' }), (error: unknown) => {
-    assert.ok(error instanceof EngramHttpError, 'a failed delete must not resolve')
-    assert.equal(error.status, 404)
-    assert.match(error.message, /observation not found/)
-    return true
-  })
-})
-
 test('mem_update forwards expected_project as the ownership guard the server requires', async () => {
   const h = harness()
   await call(h, 'mem_update', { id: 3, expected_project: 'demo', content: 'updated' })
@@ -421,23 +352,164 @@ test('mem_update forwards expected_project as the ownership guard the server req
   assert.equal(queryOf(h.requests[0]!).get('expected_project'), 'demo')
 })
 
-test('mem_delete forwards expected_project and keeps hard absent unless asked', async () => {
-  const soft = harness()
-  await call(soft, 'mem_delete', { id: 3, expected_project: 'demo' })
-  assert.equal(soft.methods[0], 'DELETE')
-  assert.equal(queryOf(soft.requests[0]!).get('expected_project'), 'demo')
-  assert.equal(queryOf(soft.requests[0]!).get('hard'), null)
-
-  const hard = harness()
-  await call(hard, 'mem_delete', { id: 3, expected_project: 'demo', hard_delete: true })
-  assert.equal(queryOf(hard.requests[0]!).get('expected_project'), 'demo')
-  assert.equal(queryOf(hard.requests[0]!).get('hard'), 'true')
-})
-
 test('no registered tool declares a project parameter', () => {
   const h = harness()
   for (const [name, definition] of h.definitions) {
     const schema = definition.parameters as { properties?: Record<string, unknown> }
     assert.ok(!Object.hasOwn(schema.properties ?? {}, 'project'), `${name} must not declare a project parameter`)
   }
+})
+
+test('mem_search forwards org, response_format and match_mode', async () => {
+  const h = harness()
+  resolveTo(h.state, 'demo')
+  await call(h, 'mem_search', { query: 'auth token', org: ' acme ', match_mode: 'all', response_format: 'compact' })
+  const query = queryOf(h.requests[0]!)
+  assert.equal(query.get('org'), 'acme')
+  assert.equal(query.get('match_mode'), 'all')
+  assert.equal(query.get('response_format'), 'compact')
+})
+
+test('mem_context forwards older_history and section caps', async () => {
+  const h = harness()
+  resolveTo(h.state, 'demo')
+  await call(h, 'mem_context', { older_history: true, observations: 2, prompts: 1, sessions: -1, pinned: 0 })
+  const query = queryOf(h.requests[0]!)
+  assert.equal(query.get('older_history'), 'true')
+  assert.equal(query.get('observations'), '2')
+  assert.equal(query.get('prompts'), '1')
+  assert.equal(query.get('sessions'), '-1')
+  assert.equal(query.get('pinned'), '0')
+})
+
+test('mem_update forwards find and replace as a targeted edit', async () => {
+  const h = harness()
+  await call(h, 'mem_update', { id: 3, expected_project: 'demo', find: 'old', replace: 'new' })
+  assert.deepEqual(h.bodies[0], { title: undefined, content: undefined, find: 'old', replace: 'new', type: undefined, scope: undefined, topic_key: undefined })
+})
+
+test('mem_get_observation forwards history pagination', async () => {
+  const h = harness()
+  await call(h, 'mem_get_observation', { id: 7, include_history: true, history_cursor: 12 })
+  assert.equal(h.requests[0], '/observations/7?include_history=true&history_cursor=12')
+})
+
+test('mem_list_projects forwards the org filter', async () => {
+  const h = harness()
+  await call(h, 'mem_list_projects', { org: 'acme' })
+  assert.equal(h.requests[0], '/projects?org=acme')
+})
+
+test('mem_save uses an explicit org, otherwise the org detected with the project', async () => {
+  const explicit = harness()
+  explicit.state.project = { kind: 'resolved', project: 'demo', source: 'config', org: 'detected' }
+  await call(explicit, 'mem_save', { title: 't', content: 'c', org: 'chosen' })
+  assert.equal(explicit.bodies[0]?.org, 'chosen')
+
+  const inherited = harness()
+  inherited.state.project = { kind: 'resolved', project: 'demo', source: 'config', org: 'detected' }
+  await call(inherited, 'mem_save', { title: 't', content: 'c' })
+  assert.equal(inherited.bodies[0]?.org, 'detected')
+})
+
+test('mem_save_prompt keeps a prompt longer than 2000 characters intact', async () => {
+  const h = harness()
+  resolveTo(h.state, 'demo')
+  const content = 'p'.repeat(3000)
+  await call(h, 'mem_save_prompt', { content })
+  assert.equal(h.bodies[0]?.content, content)
+})
+
+test('mem_search_prompts is scoped by default and widens only when asked', async () => {
+  const scoped = harness()
+  resolveTo(scoped.state, 'demo')
+  await call(scoped, 'mem_search_prompts', { query: 'engram' })
+  assert.equal(queryOf(scoped.requests[0]!).get('project'), 'demo')
+  assert.equal(queryOf(scoped.requests[0]!).get('all_projects'), null)
+
+  const all = harness()
+  await call(all, 'mem_search_prompts', { query: 'engram', all_projects: true })
+  assert.equal(queryOf(all.requests[0]!).get('project'), null)
+  assert.equal(queryOf(all.requests[0]!).get('all_projects'), 'true')
+})
+
+test('mem_consolidate posts the plan fields and never auto-confirms', async () => {
+  const h = harness()
+  await call(h, 'mem_consolidate', {
+    ids_to_delete: [2, 1],
+    new_title: 'Combined',
+    new_content: '<private>secret</private> body',
+    expected_project: 'demo',
+    confirm: false,
+  })
+  assert.deepEqual(h.methods, ['POST'])
+  assert.equal(h.requests[0], '/observations/consolidate')
+  assert.deepEqual(h.bodies[0]?.ids_to_delete, [2, 1])
+  assert.equal(h.bodies[0]?.new_content, '[REDACTED] body')
+  assert.equal(h.bodies[0]?.confirm, false)
+})
+
+test('mem_judge_many posts ordered judgments and leaves omitted provenance empty', async () => {
+  const h = harness()
+  await call(h, 'mem_judge_many', {
+    judgments: [{ judgment_id: 'rel-1', relation: 'related', reason: '<private>x</private>' }],
+  })
+  assert.deepEqual(h.methods, ['POST'])
+  assert.equal(h.requests[0], '/conflicts/judge-many')
+  assert.equal(h.bodies[0]?.session_id, undefined)
+  assert.deepEqual(h.bodies[0]?.judgments, [{ judgment_id: 'rel-1', relation: 'related', reason: '[REDACTED]' }])
+})
+
+test('mem_session_finalize posts the summary and project to the session finalize route', async () => {
+  const h = harness()
+  resolveTo(h.state, 'demo')
+  await call(h, 'mem_session_finalize', { summary: 'Goal: done' })
+  assert.equal(h.methods[0], 'POST')
+  assert.equal(h.requests[0], '/sessions/session-a/finalize')
+  assert.deepEqual(h.bodies[0], { project: 'demo', summary: 'Goal: done' })
+  assert.equal(h.state.registered, false)
+})
+
+test('read-only tools are concurrency-safe; writers are not', () => {
+  const h = harness()
+  const readOnly: Array<[string, Record<string, unknown>]> = [
+    ['mem_search', { query: 'x' }],
+    ['mem_search_prompts', { query: 'x' }],
+    ['mem_context', {}],
+    ['mem_get_observation', { id: 1 }],
+    ['mem_suggest_topic_key', {}],
+    ['mem_current_project', {}],
+    ['mem_list_projects', {}],
+    ['mem_doctor', {}],
+  ]
+  for (const [name, args] of readOnly) {
+    const definition = h.definitions.get(name)
+    assert.ok(definition?.isConcurrencySafe !== undefined, `${name} should declare concurrency safety`)
+    assert.equal(definition.isConcurrencySafe(args), true, `${name} should be concurrency-safe`)
+  }
+  assert.equal(h.definitions.get('mem_review')?.isConcurrencySafe?.({ action: 'list' }), true)
+  assert.equal(h.definitions.get('mem_review')?.isConcurrencySafe?.({ action: 'mark_reviewed' }), false)
+  assert.equal(h.definitions.get('mem_save')?.isConcurrencySafe, undefined)
+})
+
+test('registered tools exactly match the bundled Engram HTTP runtime contract', () => {
+  const h = harness()
+  const expected = Object.keys(
+    (JSON.parse(readFileSync(new URL('../runtime-contract.json', import.meta.url), 'utf8')) as {
+      operations: Record<string, unknown>
+    }).operations,
+  ).sort()
+  assert.deepEqual([...h.definitions.keys()].sort(), expected)
+  for (const admin of ['mem_delete', 'mem_stats', 'mem_timeline', 'mem_merge_projects']) {
+    assert.equal(h.definitions.has(admin), false, `${admin} must remain outside the agent tool surface`)
+  }
+})
+
+test('a contract failure blocks every tool before any memory request is made', async () => {
+  const h = harness('/repo', undefined, false, async () => {
+    throw new Error('runtime contract mismatch')
+  })
+  resolveTo(h.state, 'demo')
+  await assert.rejects(() => call(h, 'mem_search', { query: 'x' }), /runtime contract mismatch/)
+  assert.equal(h.requests.length, 0)
 })

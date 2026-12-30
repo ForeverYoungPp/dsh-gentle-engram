@@ -98,44 +98,60 @@ is Engram's own):
 
 ## Tools
 
-Twenty-two native tools, matching Engram's `agent` MCP profile except where noted:
+Twenty-three native tools, matching Engram's `agent` MCP profile:
 
-`mem_save`, `mem_search`, `mem_context`, `mem_stats`, `mem_timeline`,
-`mem_session_summary`, `mem_session_start`, `mem_session_end`, `mem_get_observation`,
-`mem_suggest_topic_key`, `mem_capture_passive`, `mem_save_prompt`, `mem_update`, `mem_delete`,
-`mem_current_project`, `mem_list_projects`, `mem_judge`, `mem_compare`, `mem_doctor`,
-`mem_review`, `mem_pin`, `mem_unpin`.
+`mem_save`, `mem_search`, `mem_search_prompts`, `mem_context`, `mem_session_summary`,
+`mem_session_finalize`, `mem_session_start`, `mem_session_end`, `mem_get_observation`,
+`mem_suggest_topic_key`, `mem_capture_passive`, `mem_save_prompt`, `mem_update`,
+`mem_consolidate`, `mem_current_project`, `mem_list_projects`, `mem_judge`, `mem_judge_many`,
+`mem_compare`, `mem_doctor`, `mem_review`, `mem_pin`, `mem_unpin`.
 
-`mem_search`, `mem_context`, `mem_stats`, `mem_timeline` and `mem_review list` read from
-this session's resolved project. Cross-project reads (`all_projects: true`, also on
-`mem_stats` and `mem_review list`) are explicit-only: the plugin never falls back to them
-automatically.
+`mem_search`, `mem_search_prompts`, `mem_context` and `mem_review list` read from this
+session's resolved project. Cross-project reads (`all_projects: true`, also on
+`mem_review list`) are explicit-only: the plugin never falls back to them automatically.
+`mem_save` and `mem_search` accept `org` and inherit the org Engram detects from
+`.engram/config.json`; `mem_list_projects` can filter by `org`.
+
+Newer Engram parameters are exposed: `mem_search` accepts `response_format: "compact"`;
+`mem_context` accepts `older_history` and the per-section caps `observations`, `prompts`,
+`sessions` and `pinned`; `mem_get_observation` accepts `include_history` and
+`history_cursor`; `mem_update` accepts `find` / `replace`; `mem_search_prompts` searches
+stored prompts. Prompt capture is no longer cut at 2,000 characters; Engram's own
+50,000-byte server limit applies.
 
 Two deliberate differences from the MCP originals:
 
 - **`mem_session_start` / `mem_session_end` take no model-supplied session id.** Session
   identity belongs to the plugin; letting the model mint keys would desynchronise every
   later capture.
-- **The set is the pre-3.x profile.** It exposes `mem_delete`, `mem_stats` and `mem_timeline`,
-  which Engram 3.x moved to its `admin` profile, and it does not expose
-  `mem_search_prompts`, `mem_consolidate`, `mem_session_finalize` or `mem_judge_many`, which
-  Engram 3.x added to `agent`. Every exposed tool still backs onto a route the current
-  server serves.
+- **The set is exactly the `agent` profile.** Administrative tools (`mem_delete`,
+  `mem_stats`, `mem_timeline`, `mem_merge_projects`) are not exposed.
+
+The plugin bundles Engram's Go-generated HTTP runtime contract and requires the server's
+`/runtime-contract` to provide the 23 agent operations with their HTTP bindings. A missing
+or changed operation blocks memory dispatch with upgrade guidance; extra operations,
+fields, or version metadata are accepted.
 
 `mem_list_projects` is read-only discovery: it reports every project, but no tool accepts a
 project argument, so it cannot be used to widen another tool's scope.
 
-`mem_update` and `mem_delete` require `expected_project`. Engram 3.7 and newer reject both
-routes without it (`400 expected_project must be a valid non-empty project name`), so the
+`mem_update` requires `expected_project`. Engram 3.7 and newer rejects the route without it
+(`400 expected_project must be a valid non-empty project name`), so the
 caller has to pass the owning project it read from `mem_get_observation` or `mem_search`;
 Engram then refuses the write if the observation belongs to a different project.
 
+Conflicts: `mem_judge` and `mem_judge_many` record verdicts on pending relation IDs from
+Engram's conflict flow, and `mem_compare` persists a semantic verdict between two
+observations. Engram 3.9.0 computes `candidates[]` only in its MCP `mem_save`; the HTTP
+`POST /observations` endpoint this plugin uses returns no candidates, so the plugin exposes
+the judgment tools but cannot surface save-time candidates itself.
+
 One transport difference from the upstream Pi adapter: this plugin sends
-`Authorization: Bearer $ENGRAM_HTTP_TOKEN` when that variable is set. Engram guards
-`DELETE /observations/{id}`, `DELETE /prompts/{id}`, `DELETE /sessions/{id}`, `GET /export` and
-`POST /import` with `requireAuth` and leaves every other route open, so without the header
-`mem_delete` would be the one exposed tool that fails on a token-protected server. With the
-variable unset the header is omitted and Engram's zero-config default applies.
+`Authorization: Bearer $ENGRAM_HTTP_TOKEN` when that variable is set. Engram guards some
+routes (deletes, export/import, consolidate, judge-many, and session finalize) with
+`requireAuth` and leaves the rest open, so the header is required on a token-protected
+server. With the variable unset the header is omitted and Engram's zero-config default
+applies.
 
 ## Multi-repository workspaces
 

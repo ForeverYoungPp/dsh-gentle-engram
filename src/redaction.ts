@@ -11,11 +11,42 @@
  * @module dsh-gentle-engram/redaction
  */
 
-const PRIVATE_TAG_PATTERN = /<private>[\s\S]*?<\/private>/gi
+const PRIVATE_TAG_PATTERN = /<(\/?)private>/gi
 
-/** Replace every explicit private block with a marker. */
+/**
+ * Replace every explicit private block with a marker.
+ *
+ * Nested blocks end at their outer closing tag, matching Engram's current
+ * private-block convention; a loose opening tag redacts through the next
+ * closing tag only, so later public text is kept.
+ */
 export function redactPrivateTags(value: string): string {
-  return value.replace(PRIVATE_TAG_PATTERN, '[REDACTED]')
+  const open: number[] = []
+  const blocks: Array<[number, number]> = []
+  let first = -1
+  for (const tag of value.matchAll(PRIVATE_TAG_PATTERN)) {
+    const index = tag.index
+    if (tag[1] === '') {
+      open.push(index)
+      if (first < 0) first = index
+      continue
+    }
+    if (open.length === 0) continue
+    let start = open.pop() as number
+    if (first >= 0) start = first
+    first = -1
+    while (blocks.length > 0 && (blocks[blocks.length - 1] as [number, number])[1] > start) {
+      start = Math.min(start, (blocks.pop() as [number, number])[0])
+    }
+    blocks.push([start, index + tag[0].length])
+  }
+  let result = ''
+  let copied = 0
+  for (const [start, end] of blocks) {
+    result += value.slice(copied, start) + '[REDACTED]'
+    copied = end
+  }
+  return result + value.slice(copied)
 }
 
 /**

@@ -393,3 +393,23 @@ test('a retry backoff survives an otherwise empty event loop', () => {
   )
   assert.equal(child.stdout.trim(), 'refused', 'the retry must settle with the transport failure it observed')
 })
+
+test('an unloaded plugin aborts in-flight work without retrying or warning', async () => {
+  const stub = stubFetch(() => { throw refusedError() })
+  const controller = new AbortController()
+  controller.abort()
+  const warnings: string[] = []
+  const unloaded = createClient(
+    { ...resolveConfig({ fetchMaxAttempts: 3 }), url: undefined },
+    { info() {}, warn(message: string) { warnings.push(message) } },
+    controller.signal,
+  )
+  try {
+    await assert.rejects(() => unloaded.request('/search?q=x'))
+    assert.equal(stub.calls.length, 1, 'an aborted lifecycle must not be retried')
+    assert.equal(await unloaded.bestEffort('/search?q=x'), null)
+    assert.deepEqual(warnings, [], 'unload must not log background capture failures')
+  } finally {
+    stub.restore()
+  }
+})

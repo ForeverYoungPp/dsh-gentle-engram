@@ -91,11 +91,13 @@ export async function archiveSummary(
   project: string,
   content: string,
 ): Promise<JsonValue> {
+  const org = state.project?.kind === 'resolved' ? state.project.org : undefined
   return client.request<JsonValue>('/observations', {
     method: 'POST',
     body: {
       session_id: state.engramSessionId,
       project,
+      ...(org === undefined ? {} : { org }),
       type: 'session_summary',
       title: 'Session summary',
       content,
@@ -115,11 +117,13 @@ export async function archiveCompaction(
   summary: string,
 ): Promise<ArchiveOutcome> {
   try {
+    const org = state.project?.kind === 'resolved' ? state.project.org : undefined
     const result = await client.requestResult('/observations', {
       method: 'POST',
       body: {
         session_id: state.engramSessionId,
         project,
+        ...(org === undefined ? {} : { org }),
         type: 'session_summary',
         title: 'Compaction recovery summary',
         content: summary,

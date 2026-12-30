@@ -32,13 +32,14 @@ import {
   warnCapture,
 } from './capture.ts'
 import { createClient } from './engram/client.ts'
+import { runtimeContractID, runtimeContractIdentity } from './engram/contract.ts'
 import { ambiguityGuidance, resolveProject } from './engram/project.ts'
 import { createServerManager } from './engram/server.ts'
 import type { JsonValue } from './json.ts'
 import { PROTOCOL_CONTEXT_NAME, PROTOCOL_CONTEXT_ORDER, PROTOCOL_TEXT } from './protocol.ts'
 import { redactText } from './redaction.ts'
 import { createRegistration } from './registration.ts'
-import { createSessionRegistry, DRAIN_TIMEOUT_MS, type SessionState } from './session.ts'
+import { createSessionRegistry, DRAIN_TIMEOUT_MS, MAX_PENDING_BACKGROUND, type SessionState } from './session.ts'
 import { registerTools, requireProject } from './tools.ts'
 
 export const name = 'dsh-gentle-engram'
@@ -81,9 +82,45 @@ function resultText(result: unknown): string {
 
 export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
   const config = resolveConfig(rawConfig)
-  const client = createClient(config, ctx.logger)
-  const server = createServerManager(config, client, ctx.logger)
+  const lifecycle = ctx.fiber?.signal
+  const client = createClient(config, ctx.logger, lifecycle)
+  const server = createServerManager(config, client, ctx.logger, lifecycle)
+  ctx.effect(() => () => { server.dispose() }, 'engram.server')
   const sessions = createSessionRegistry(ctx.logger)
+  let contractIdentity: string | undefined
+  let contractFailure: Error | undefined
+
+  function contractFailureMessage(reason: string): string {
+    return `dsh-gentle-engram rejected the Engram runtime contract: ${reason}. Expected ${runtimeContractID}. Upgrade Engram and restart its server, then reload the plugin; verify ENGRAM_URL/ENGRAM_BIN. Memory dispatch was blocked.`
+  }
+
+  /**
+   * Qualify the server against the bundled Go-generated HTTP contract before
+   * any memory dispatch. A readable mismatch is cached and blocks dispatch;
+   * unavailable servers stay retryable through the normal startup path.
+   */
+  async function ensureContract(): Promise<void> {
+    if (contractFailure !== undefined) throw contractFailure
+    if (contractIdentity !== undefined) return
+    await server.ensure()
+    let response: JsonValue | null
+    try {
+      response = await client.request<JsonValue>('/runtime-contract')
+    } catch (error: unknown) {
+      throw new Error(contractFailureMessage(`missing or unavailable contract (${error instanceof Error ? error.message : String(error)})`))
+    }
+    try {
+      const identity = runtimeContractIdentity(response)
+      const local = server.instanceId()
+      if (local !== undefined && identity !== local) {
+        throw new Error('contract identity does not match the local server')
+      }
+      contractIdentity = identity
+    } catch (error: unknown) {
+      contractFailure = new Error(contractFailureMessage(error instanceof Error ? error.message : String(error)))
+      throw contractFailure
+    }
+  }
 
   const summarize = async (state: SessionState, content: string): Promise<JsonValue> => {
     const project = requireProject(state)
@@ -92,7 +129,7 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
 
   const OWN_TOOL_NAMES = new Set(registerTools(
     definition => ctx.tools.register(definition),
-    { client, sessions, logger: ctx.logger, config, summarize, startSession, ensureRegistered },
+    { client, sessions, logger: ctx.logger, config, summarize, startSession, ensureRegistered, ensureContract },
   ))
 
   /**
@@ -118,6 +155,7 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
         return
       }
 
+      await ensureContract()
       const resolution = await resolveProject(client, state.cwd)
       state.project = resolution
       state.projectCheckedAt = Date.now()
@@ -261,7 +299,7 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
    * warming up.
    */
   async function capturePrompt(state: SessionState, text: string): Promise<void> {
-    await sessions.enqueue(state, async () => {
+    const queued = sessions.enqueueIfRoom(state, async () => {
       await startState(state)
       if (!(await ensureRegistered(state))) return
       // The project comes from this session's resolution. Defence in depth:
@@ -275,10 +313,15 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
           // registration may have re-keyed the session on an ended agent id.
           session_id: state.engramSessionId,
           project,
-          content: redactText(text).slice(0, 2000),
+          content: redactText(text),
         },
       })
-    })
+    }, MAX_PENDING_BACKGROUND)
+    if (queued === undefined) {
+      ctx.logger.warn('engram: prompt capture dropped because this session already has the maximum number of queued captures')
+      return
+    }
+    await queued
   }
 
   // Prompt capture. The event also fires for plugin-injected messages, so the
@@ -303,7 +346,7 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
   /** Send one tool result to Engram's passive extractor, once it can be attributed. */
   async function captureResult(state: SessionState, text: string, toolName: string): Promise<void> {
     // Queued as one unit with its gate, for the same reason as capturePrompt.
-    await sessions.enqueue(state, async () => {
+    const queued = sessions.enqueueIfRoom(state, async () => {
       await startState(state)
       if (!(await ensureRegistered(state))) return
       // Same defence-in-depth gate as capturePrompt: the project comes from
@@ -321,7 +364,12 @@ export function apply(ctx: Context, rawConfig?: ConfigOutput): void {
           source: toolName,
         },
       })
-    })
+    }, MAX_PENDING_BACKGROUND)
+    if (queued === undefined) {
+      ctx.logger.warn('engram: passive capture dropped because this session already has the maximum number of queued captures')
+      return
+    }
+    await queued
   }
 
   // Passive capture. Engram's server-side parser decides what becomes a

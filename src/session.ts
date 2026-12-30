@@ -97,12 +97,21 @@ export interface SessionRegistry {
   forget(id: string): void
   /** Run one operation after every previously queued operation for the session. */
   enqueue<T>(state: SessionState, operation: () => Promise<T>): Promise<T>
+  /**
+   * Queue a background operation only while fewer than `limit` operations are
+   * pending; returns undefined when the queue is full so a slow server cannot
+   * grow memory without bound.
+   */
+  enqueueIfRoom<T>(state: SessionState, operation: () => Promise<T>, limit: number): Promise<T> | undefined
   /** Wait for the session's queued work, bounded. */
   drain(state: SessionState, timeoutMs: number): Promise<void>
 }
 
 /** Default bound for draining a session's writes at a turn boundary. */
 export const DRAIN_TIMEOUT_MS = 5000
+
+/** Per-session bound for background prompt/tool-result captures. */
+export const MAX_PENDING_BACKGROUND = 32
 
 /**
  * Create the registry.
@@ -111,6 +120,21 @@ export const DRAIN_TIMEOUT_MS = 5000
  */
 export function createSessionRegistry(logger: Logger): SessionRegistry {
   const states = new Map<string, SessionState>()
+
+  function enqueue<T>(state: SessionState, operation: () => Promise<T>): Promise<T> {
+    state.pending += 1
+    const run = state.tail.then(operation)
+    // The stored tail always settles, and is the exact object the cleanup
+    // compares against — the previous version of this plugin stored a
+    // derived promise while comparing the original, so the delete branch was
+    // unreachable and every session leaked an entry.
+    const settled = run.then(
+      () => { state.pending -= 1 },
+      () => { state.pending -= 1 },
+    )
+    state.tail = settled
+    return run
+  }
 
   return {
     get(id: string | undefined): SessionState | undefined {
@@ -147,19 +171,10 @@ export function createSessionRegistry(logger: Logger): SessionRegistry {
     forget(id: string): void {
       if (states.delete(id)) logger.info(`engram: released session state for ${id}`)
     },
-    enqueue<T>(state: SessionState, operation: () => Promise<T>): Promise<T> {
-      state.pending += 1
-      const run = state.tail.then(operation)
-      // The stored tail always settles, and is the exact object the cleanup
-      // compares against — the previous version of this plugin stored a
-      // derived promise while comparing the original, so the delete branch was
-      // unreachable and every session leaked an entry.
-      const settled = run.then(
-        () => { state.pending -= 1 },
-        () => { state.pending -= 1 },
-      )
-      state.tail = settled
-      return run
+    enqueue,
+    enqueueIfRoom<T>(state: SessionState, operation: () => Promise<T>, limit: number): Promise<T> | undefined {
+      if (state.pending >= limit) return undefined
+      return enqueue(state, operation)
     },
     async drain(state: SessionState, timeoutMs: number): Promise<void> {
       // Loop rather than racing one snapshot of the tail: a capture can enqueue

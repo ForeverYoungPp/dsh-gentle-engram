@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@10.15.0",
   "engines": {
-    "node": ">=22.18",
+    "node": "^24.22.3 || >=26.13.1",
     "dsh": "^0.4.0-rc.2"
   },
   "description": "HTTP-native Engram persistent memory integration for DeepSeek Harness",
@@ -22,6 +22,7 @@
   "files": [
     "dist",
     "cordis.patch.yml",
+    "runtime-contract.json",
     "README.md",
     "docs/DESIGN.md",
     "LICENSE"
@@ -36,7 +37,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    }
+    },
+    "capabilities": ["tools:register", "network:egress", "system-prompt:write", "subprocess", "fs:read"],
+    "labels": ["prompt-modification"]
   },
   "keywords": [
     "deepseek-harness",
@@ -47,7 +50,6 @@
   ],
   "scripts": {
     "build": "tsdown",
-    "prepare": "tsdown",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test",
     "prepublishOnly": "pnpm run typecheck && pnpm run build"

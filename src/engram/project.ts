@@ -19,6 +19,7 @@ import { EngramHttpError } from './errors.ts'
 /** Engram's `GET /project/current` envelope. */
 export interface ProjectEnvelope {
   readonly project?: unknown
+  readonly org?: unknown
   readonly project_source?: unknown
   readonly project_path?: unknown
   readonly cwd?: unknown
@@ -29,7 +30,7 @@ export interface ProjectEnvelope {
 
 /** Resolution state for one session's workspace. */
 export type ProjectResolution =
-  | { readonly kind: 'resolved'; readonly project: string; readonly source: string }
+  | { readonly kind: 'resolved'; readonly project: string; readonly source: string; readonly org?: string }
   | { readonly kind: 'pending'; readonly reason: string; readonly available: readonly string[] }
   | { readonly kind: 'failed'; readonly reason: string; readonly available: readonly string[] }
 
@@ -144,7 +145,13 @@ export async function resolveProject(client: EngramClient, cwd: string): Promise
 
     const project = isSafeDetectedProject(envelope)
     if (project !== undefined) {
-      return { kind: 'resolved', project, source: asString(envelope.project_source) ?? 'unknown' }
+      const org = asString(envelope.org)
+      return {
+        kind: 'resolved',
+        project,
+        source: asString(envelope.project_source) ?? 'unknown',
+        ...(org === undefined ? {} : { org }),
+      }
     }
     const available = asStringList(envelope.available_projects)
     const hint = asString(envelope.error_hint) ?? asString(envelope.warning)

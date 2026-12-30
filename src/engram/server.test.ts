@@ -256,6 +256,36 @@ test('the configured port reaches the spawned server as ENGRAM_PORT', async (t) 
   assert.equal(readFileSync(envRecord, 'utf8').trim(), '7654')
 })
 
+test('dispose stops the server this manager spawned', async (t) => {
+  const dir = tempDir(t)
+  const pidFile = join(dir, 'serve.pid')
+  const binary = stubBinary(dir, `
+    if (process.argv[2] === 'instance-id') { console.log('${LOCAL_INSTANCE_ID}'); process.exit(0) }
+    require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+    setTimeout(() => process.exit(0), 60000)
+  `)
+  let probes = 0
+  stubFetch(t, () => {
+    probes += 1
+    if (probes === 1) throw refusedError()
+    return new Response(JSON.stringify({ instance_id: LOCAL_INSTANCE_ID }), { status: 200 })
+  })
+  const config = configFor(binary)
+  const logger = recordingLogger()
+  const manager = createServerManager(config, createClient(config, logger), logger)
+  t.after(() => { try { manager.dispose() } catch { /* already disposed */ } })
+
+  await manager.ensure()
+  await waitUntil(() => existsSync(pidFile))
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  const alive = (): boolean => {
+    try { process.kill(pid, 0); return true } catch { return false }
+  }
+  assert.equal(alive(), true)
+  manager.dispose()
+  await waitUntil(() => !alive())
+})
+
 test('ensure() rejects with the startup-timeout error when the server never becomes ready', async (t) => {
   const dir = tempDir(t)
   const binary = recordingBinary(dir, join(dir, 'invocations.log'), 2000)

@@ -49,3 +49,13 @@ test('redactText redacts then trims surrounding whitespace', () => {
   const input = '   \n <private>secret</private> padded \n  '
   assert.equal(redactText(input), '[REDACTED] padded')
 })
+
+test('redactPrivateTags removes a nested private block through its outer closing tag', () => {
+  const input = 'before <private>top <private>nested</private> tail</private> after'
+  assert.equal(redactPrivateTags(input), 'before [REDACTED] after')
+})
+
+test('redactPrivateTags ends a loose opening tag at the next closing tag and keeps later text', () => {
+  const input = 'a <private>loose <private>inner</private> keep'
+  assert.equal(redactPrivateTags(input), 'a [REDACTED] keep')
+})

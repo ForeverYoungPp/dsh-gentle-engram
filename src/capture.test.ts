@@ -33,6 +33,11 @@ test('the compaction call site passes no Engram context to the notice', async ()
     'the compaction notice is no longer built without context')
 })
 
+test('captured prompts are not truncated at 2000 characters', async () => {
+  const source = await readFile(new URL('./index.ts', import.meta.url), 'utf8')
+  assert.ok(!source.includes('slice(0, 2000)'), 'index.ts still truncates captured prompts')
+})
+
 // Passive capture: the gate and the payload must be the same string. The gate
 // used to test the full result while the payload was sliced from the start, so
 // a header past the cut passed the gate and was removed before sending — a

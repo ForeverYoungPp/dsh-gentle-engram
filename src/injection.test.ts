@@ -42,6 +42,10 @@ function createHarness(): { readonly contributor: () => Contributor | undefined 
     logger: { info() {}, warn() {} },
     tools: { register: () => () => {} },
     on: () => () => false,
+    effect: (execute: () => unknown) => {
+      execute()
+      return () => {}
+    },
     inject: (
       _deps: readonly string[],
       callback: (scope: { readonly systemPrompt: { context(entry: Contributor): () => void } }) => void,
@@ -69,4 +73,11 @@ test('the prompt contributor returns the protocol text alone for an untouched se
   const output = text({ agent: { id: 'session-x' } })
   assert.ok(!output.includes(REMOVED_HEADING), 'the contributor still emits a memory payload')
   assert.equal(output, PROTOCOL_TEXT, 'the contributor must return the protocol and nothing else')
+})
+
+test('the protocol carries the current search, conflict and session-finalize guidance', () => {
+  assert.match(PROTOCOL_TEXT, /2–3 distinctive keywords/)
+  assert.match(PROTOCOL_TEXT, /mem_judge_many/)
+  assert.match(PROTOCOL_TEXT, /mem_session_finalize/)
+  assert.match(PROTOCOL_TEXT, /match_mode:"all"/)
 })

@@ -63,7 +63,7 @@ export interface EngramClient {
    * whose `/health` `instance_id` matches is `ready`; a mismatch, a missing
    * field, or an unreadable body is `foreign`.
    */
-  probeHealth(expectedInstanceId: string): Promise<EngramHealth>
+  probeHealth(expectedInstanceId: string, signal?: AbortSignal): Promise<EngramHealth>
   /** Install the one-generation recovery hook used after a refused connection. */
   setRecovery(recovery: (() => Promise<boolean>) | undefined): void
 }
@@ -100,8 +100,9 @@ function timeoutMessage(path: string, method: string, timeoutMs: number): string
  *
  * @param config - resolved plugin configuration.
  * @param logger - diagnostic sink; every background failure is reported here.
+ * @param lifecycle - plugin unload signal; aborting it cancels in-flight work.
  */
-export function createClient(config: EngramConfig, logger: Logger): EngramClient {
+export function createClient(config: EngramConfig, logger: Logger, lifecycle?: AbortSignal): EngramClient {
   const baseUrl = config.url ?? `http://127.0.0.1:${config.port}`
   let recovery: (() => Promise<boolean>) | undefined
 
@@ -109,7 +110,10 @@ export function createClient(config: EngramConfig, logger: Logger): EngramClient
     const method = options.method ?? 'GET'
     const token = engramAuthToken()
     const timeout = AbortSignal.timeout(config.requestTimeoutMs)
-    const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    const signals = [timeout]
+    if (options.signal !== undefined) signals.push(options.signal)
+    if (lifecycle !== undefined) signals.push(lifecycle)
+    const signal = signals.length === 1 ? timeout : AbortSignal.any(signals)
     try {
       const response = await fetch(`${baseUrl}${redactUrlPath(path)}`, {
         method,
@@ -156,6 +160,8 @@ export function createClient(config: EngramConfig, logger: Logger): EngramClient
       if ('response' in outcome) return { data: await decode<T>(outcome.response) }
 
       const error = outcome.failure
+      // Unloading the plugin is not a retryable transport failure.
+      if (lifecycle?.aborted === true) throw error
       // A timeout may already have applied server-side; never replay it.
       if (isTimeoutError(error)) return { data: null, timedOutMethod: method }
 
@@ -206,14 +212,21 @@ export function createClient(config: EngramConfig, logger: Logger): EngramClient
       } catch (error: unknown) {
         // Background capture must never be silent: a user whose memories
         // stopped being saved deserves a signal.
-        logger.warn(`engram background capture to ${redactUrlPath(path)} failed: ${messageOf(error)}`)
+        if (lifecycle?.aborted !== true) {
+          logger.warn(`engram background capture to ${redactUrlPath(path)} failed: ${messageOf(error)}`)
+        }
         return null
       }
     },
-    async probeHealth(expectedInstanceId: string): Promise<EngramHealth> {
+    async probeHealth(expectedInstanceId: string, signal?: AbortSignal): Promise<EngramHealth> {
       let response: Response
       try {
-        response = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) })
+        const signals = [AbortSignal.timeout(HEALTH_TIMEOUT_MS)]
+        if (signal !== undefined) signals.push(signal)
+        if (lifecycle !== undefined) signals.push(lifecycle)
+        response = await fetch(`${baseUrl}/health`, {
+          signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
+        })
       } catch (error: unknown) {
         if (isTimeoutError(error)) return 'indeterminate'
         if (isConnectionRefusedError(error)) return 'refused'

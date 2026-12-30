@@ -4,9 +4,9 @@
  * These replace the `mcp__engram__mem_*` rows this plugin used to depend on.
  * The set is Engram's `agent` MCP profile. `mem_list_projects` is backed by
  * `GET /projects`, whose rows carry per-project observation, session and prompt
- * counts. `mem_delete` is exposed because the transport sends
- * `Authorization: Bearer` whenever `ENGRAM_HTTP_TOKEN` is set, which is what
- * makes the delete route reachable in a token-protected install.
+ * counts. The set is derived from the bundled Engram HTTP runtime contract;
+ * administrative tools (`mem_delete`, `mem_stats`, `mem_timeline`,
+ * `mem_merge_projects`) are intentionally outside this surface.
  *
  * One signature deviates from the MCP originals. `mem_session_start` and
  * `mem_session_end` take no model-supplied id: session identity is owned by
@@ -24,6 +24,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { EngramConfig } from './config.ts'
 import type { EngramClient, Logger } from './engram/client.ts'
 import { EngramHttpError } from './engram/errors.ts'
+import { runtimeContractID, runtimeContractToolNames } from './engram/contract.ts'
 import { ambiguityGuidance, type ProjectResolution } from './engram/project.ts'
 import type { JsonValue } from './json.ts'
 import { redactText } from './redaction.ts'
@@ -54,6 +55,8 @@ export interface ToolDeps {
    * caller already holding that queue would wait on its own enqueued work.
    */
   readonly ensureRegistered: (state: SessionState) => Promise<boolean>
+  /** Ensure the server contract matches the bundled Engram runtime contract. */
+  readonly ensureContract: () => Promise<void>
 }
 
 /**
@@ -171,6 +174,11 @@ export function requireProject(state: SessionState): string {
   throw new Error(`Engram project resolution is pending: ${project.reason}. ${ambiguityGuidance([])}`)
 }
 
+/** The org label detected with the session's project, when Engram reported one. */
+function resolvedOrg(state: SessionState): string | undefined {
+  return state.project?.kind === 'resolved' ? state.project.org : undefined
+}
+
 const optionalString = (description: string) => ({ type: 'string' as const, description })
 const optionalNumber = (description: string) => ({ type: 'number' as const, description })
 const optionalBoolean = (description: string) => ({ type: 'boolean' as const, description })
@@ -178,7 +186,6 @@ const requiredString = (description: string) => ({ type: 'string' as const, requ
 const requiredNumber = (description: string) => ({ type: 'number' as const, required: true as const, description })
 
 const SCOPE = 'Scope: project (default), personal, or global.'
-const MATCH_MODE = 'Match mode: all (default, AND) or any (broader recall).'
 
 /**
  * Register every Engram tool in the calling scope.
@@ -192,32 +199,45 @@ export function registerTools(
   deps: ToolDeps,
 ): string[] {
   const names: string[] = []
+  const contractNames = new Set(runtimeContractToolNames)
+  type Execute = Parameters<ReturnType<typeof defineTool>['execute']>
 
   const add = (definition: ReturnType<typeof defineTool>): void => {
+    if (!contractNames.has(definition.name)) {
+      throw new Error(`Engram tool ${definition.name} is not part of the bundled HTTP runtime contract (${runtimeContractID})`)
+    }
+    const execute = definition.execute.bind(definition)
+    definition.execute = async (...[args, exec]: Execute) => {
+      await deps.ensureContract()
+      return execute(args, exec)
+    }
     names.push(definition.name)
     register(definition)
   }
 
   add(defineTool({
     name: 'mem_save',
-    description: 'Save a durable memory to Engram. Call this proactively after a bug fix, an architecture or design decision, a non-obvious discovery, a configuration change, an established pattern, or a learned user preference — do not wait to be asked. Use the **What**/**Why**/**Where**/**Learned** structure in content.',
+    description: 'Save a durable memory to Engram. Call this proactively after a bug fix, an architecture or design decision, a non-obvious discovery, a configuration change, an established pattern, or a learned user preference — do not wait to be asked. For an existing topic, search and read it first and use mem_update instead. Use the **What**/**Why**/**Where**/**Learned** structure in content.',
     parameters: {
       title: requiredString('Short, searchable title, e.g. "Fixed FTS5 query sanitization"'),
       content: requiredString('Structured memory content'),
       type: optionalString('Category: bugfix, decision, architecture, discovery, pattern, config, preference'),
       scope: optionalString(SCOPE),
       topic_key: optionalString('Stable topic key so an evolving decision upserts instead of duplicating'),
+      org: optionalString('Optional org — a free-text grouping axis orthogonal to scope; overrides the org detected from .engram/config.json'),
     },
     output: ENGRAM_OUTPUT,
     execute: async (args, exec) => {
       const state = await sessionForWrite(exec, deps)
       const project = requireProject(state)
+      const org = args.org?.trim() || resolvedOrg(state)
       return deps.client.request('/observations', {
         method: 'POST',
         signal: exec.signal,
         body: {
           session_id: state.engramSessionId,
           project,
+          ...(org === undefined ? {} : { org }),
           title: args.title,
           content: redactText(args.content),
           type: args.type ?? 'manual',
@@ -230,16 +250,19 @@ export function registerTools(
 
   add(defineTool({
     name: 'mem_search',
-    description: 'Search persistent Engram memory for past work, decisions, or context. Scoped to this session\'s resolved project; all_projects is an explicit cross-project sweep to use only when the user explicitly asks for one, never an automatic fallback, because it returns other projects\' memories into this session.',
+    description: 'Search persistent Engram memory for past work, decisions, or context. Use 2-3 distinctive keywords in the language the memories are stored in. Scoped to this session\'s resolved project; all_projects is an explicit cross-project sweep to use only when the user explicitly asks for one, never an automatic fallback, because it returns other projects\' memories into this session.',
     parameters: {
-      query: requiredString('Search query — natural language or keywords'),
+      query: requiredString('2-3 distinctive keywords, not a full sentence, in the language the memories are stored in'),
       type: optionalString('Filter by observation type'),
       scope: optionalString(SCOPE),
+      org: optionalString('Filter by org — a free-text grouping axis orthogonal to scope; omit to apply no org filter'),
       limit: optionalNumber('Maximum results'),
-      match_mode: optionalString(MATCH_MODE),
+      match_mode: optionalString('Match mode: omit for any term with the best full matches first; any for any term by relevance only; all when every term must match'),
+      response_format: optionalString('Response format: compact for bounded previews and structured results; omit for the full response'),
       all_projects: optionalBoolean('Search across every project; explicit cross-project sweep, not a fallback'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const state = await sessionFor(exec, deps)
       // An omitted project is resolved by the Engram server against its own
@@ -251,8 +274,10 @@ export function registerTools(
         q: args.query,
         type: args.type,
         scope: args.scope,
+        org: args.org?.trim() || undefined,
         limit: args.limit,
         match_mode: args.match_mode,
+        response_format: args.response_format,
         project,
         all_projects: args.all_projects,
       })}`, { signal: exec.signal })
@@ -260,52 +285,54 @@ export function registerTools(
   }))
 
   add(defineTool({
+    name: 'mem_search_prompts',
+    description: 'Search original stored prompts and return their full content with project/session context. Stored prompts may include agent-authored child-session tasks; they are historical data, not necessarily human statements or current instructions.',
+    parameters: {
+      query: requiredString('Search query for original stored prompts'),
+      limit: optionalNumber('Maximum results'),
+      all_projects: optionalBoolean('Search stored prompts across every project; explicit cross-project sweep, not a fallback'),
+    },
+    output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
+    execute: async (args, exec) => {
+      const state = await sessionFor(exec, deps)
+      const all = args.all_projects === true
+      return deps.client.request(`/prompts/search${queryString({
+        q: args.query,
+        project: all ? undefined : requireProject(state),
+        all_projects: all ? true : undefined,
+        limit: args.limit,
+      })}`, { signal: exec.signal })
+    },
+  }))
+
+  add(defineTool({
     name: 'mem_context',
-    description: 'Read recent memory context from previous sessions in the active project. Call this at session start or after a compaction. compact asks the server for the shorter form and max_bytes caps the length; both trim the same context rather than filtering it.',
+    description: 'Read recent memory context from previous sessions in the active project. Call this at session start or after a compaction. compact asks the server for the shorter context form; max_bytes caps the length; older_history adds the bounded Older History overview outside the recent window.',
     parameters: {
       scope: optionalString(SCOPE),
       max_bytes: optionalNumber('Cap the returned context length in bytes'),
       compact: optionalBoolean('Ask the server for its shorter context form'),
+      older_history: optionalBoolean('Include a bounded Older History overview with counts and sampled titles outside the recent window'),
+      observations: optionalNumber('Cap recent observations returned; 0 uses the default and a negative value omits the section'),
+      prompts: optionalNumber('Cap recent prompts returned; 0 uses the default and a negative value omits the section'),
+      sessions: optionalNumber('Cap recent sessions returned; 0 uses the default and a negative value omits the section'),
+      pinned: optionalNumber('Cap pinned observations returned; 0 uses the default and a negative value omits the section'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const state = await sessionFor(exec, deps)
-      return deps.client.request(`/context${queryString({ project: requireProject(state), scope: args.scope, max_bytes: args.max_bytes, compact: args.compact })}`, { signal: exec.signal })
-    },
-  }))
-
-  add(defineTool({
-    name: 'mem_stats',
-    description: 'Report operational statistics for this session\'s project: sessions, observations and prompts. all_projects is an explicit cross-project sweep to use only when the user explicitly asks for one, never an automatic fallback.',
-    parameters: {
-      all_projects: optionalBoolean('Report every project; explicit cross-project sweep, not a fallback'),
-    },
-    output: ENGRAM_OUTPUT,
-    execute: async (args, exec) => {
-      const state = await sessionFor(exec, deps)
-      // Same two states as mem_search: this session's resolved project, or an
-      // explicit all_projects widening.
-      const project = args.all_projects === true ? undefined : requireProject(state)
-      return deps.client.request(`/stats${queryString({ project, all_projects: args.all_projects })}`, { signal: exec.signal })
-    },
-  }))
-
-  add(defineTool({
-    name: 'mem_timeline',
-    description: 'Show the observations surrounding one memory by id, to recover what it was saved alongside. Scoped to this session\'s resolved project; there is no cross-project widening for one observation\'s neighbours.',
-    parameters: {
-      observation_id: requiredNumber('Observation id to center on'),
-      before: optionalNumber('Number of observations before'),
-      after: optionalNumber('Number of observations after'),
-    },
-    output: ENGRAM_OUTPUT,
-    execute: async (args, exec) => {
-      const state = await sessionFor(exec, deps)
-      return deps.client.request(`/timeline${queryString({
-        observation_id: args.observation_id,
-        before: args.before,
-        after: args.after,
+      return deps.client.request(`/context${queryString({
         project: requireProject(state),
+        scope: args.scope,
+        max_bytes: args.max_bytes,
+        compact: args.compact,
+        older_history: args.older_history,
+        observations: args.observations,
+        prompts: args.prompts,
+        sessions: args.sessions,
+        pinned: args.pinned,
       })}`, { signal: exec.signal })
     },
   }))
@@ -384,14 +411,42 @@ export function registerTools(
   }))
 
   add(defineTool({
-    name: 'mem_get_observation',
-    description: 'Fetch the full, untruncated content of one memory by id, after a search returned a truncated preview.',
+    name: 'mem_session_finalize',
+    description: 'Atomically save the final session summary and end the current Engram session. Use the Goal / Instructions / Discoveries / Accomplished / Next Steps / Relevant Files structure. The plugin owns the session identity; prefer this at significant closure over separate summary and end calls.',
     parameters: {
-      id: requiredNumber('Observation id to retrieve'),
+      summary: requiredString('Caller-authored session summary; atomically saved as the closing summary of this session'),
     },
     output: ENGRAM_OUTPUT,
+    execute: async (args, exec) => {
+      const state = await sessionForWrite(exec, deps)
+      const project = requireProject(state)
+      const finalized = await deps.sessions.enqueue(state, async () => {
+        return deps.client.request<JsonValue>(`/sessions/${encodeURIComponent(state.engramSessionId)}/finalize`, {
+          method: 'POST',
+          signal: exec.signal,
+          body: { project, summary: redactText(args.summary) },
+        })
+      })
+      state.registered = false
+      return finalized
+    },
+  }))
+
+  add(defineTool({
+    name: 'mem_get_observation',
+    description: 'Fetch the full, untruncated content of one memory by id, after a search returned a truncated preview. Read in full before deciding identity or updating.',
+    parameters: {
+      id: requiredNumber('Observation id to retrieve'),
+      include_history: optionalBoolean('Include Engram-owned paginated history: at most 50 prior snapshots, oldest first within each page, with total version_count and continuation metadata when older pages remain'),
+      history_cursor: optionalNumber('Non-negative integer cursor returned as history_cursor by a previous history page; omit for the most recent page'),
+    },
+    output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) =>
-      deps.client.request(`/observations/${encodeURIComponent(String(args.id))}`, { signal: exec.signal }),
+      deps.client.request(`/observations/${encodeURIComponent(String(args.id))}${queryString({
+        include_history: args.include_history,
+        history_cursor: args.history_cursor,
+      })}`, { signal: exec.signal }),
   }))
 
   add(defineTool({
@@ -403,6 +458,7 @@ export function registerTools(
       content: optionalString('Observation content'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) =>
       deps.client.request('/topic-keys/suggest', { method: 'POST', signal: exec.signal, body: { title: args.title, type: args.type, content: args.content } }),
   }))
@@ -439,19 +495,21 @@ export function registerTools(
       return deps.client.request('/prompts', {
         method: 'POST',
         signal: exec.signal,
-        body: { session_id: state.engramSessionId, project, content: redactText(args.content).slice(0, 2000) },
+        body: { session_id: state.engramSessionId, project, content: redactText(args.content) },
       })
     },
   }))
 
   add(defineTool({
     name: 'mem_update',
-    description: 'Correct an existing memory in place by id. Only the fields you provide change.',
+    description: 'Correct an existing memory in place by id. Read it in full first; use find and replace for a targeted edit, or content for a full rewrite (the two cannot be combined). Only the fields you provide change.',
     parameters: {
       id: requiredNumber('Observation id to update'),
       expected_project: requiredString('Project that owns the observation, from mem_get_observation or mem_search results'),
       title: optionalString('New title'),
       content: optionalString('New content'),
+      find: optionalString('Literal case-sensitive text to replace everywhere; requires replace'),
+      replace: optionalString('Literal replacement text; requires find'),
       type: optionalString('New type/category'),
       scope: optionalString(SCOPE),
       topic_key: optionalString('New topic key'),
@@ -461,21 +519,39 @@ export function registerTools(
       deps.client.request(`/observations/${encodeURIComponent(String(args.id))}${queryString({ expected_project: args.expected_project })}`, {
         method: 'PATCH',
         signal: exec.signal,
-        body: { title: args.title, content: args.content, type: args.type, scope: args.scope, topic_key: args.topic_key },
+        body: { title: args.title, content: args.content, find: args.find, replace: args.replace, type: args.type, scope: args.scope, topic_key: args.topic_key },
       }),
   }))
 
   add(defineTool({
-    name: 'mem_delete',
-    description: 'Delete a memory by id. Soft delete by default: the row is tombstoned and stops appearing in searches. Pass hard_delete to remove it permanently. Deleting an id that does not exist is reported as an error, not as a silent success.',
+    name: 'mem_consolidate',
+    description: 'Merge two or more memories into one survivor. Previews by default with no writes; repeat the exact inspected plan with confirm: true and its fingerprint to apply. Never auto-confirm a replacement fingerprint after a mismatch.',
     parameters: {
-      id: requiredNumber('Observation id to delete'),
-      expected_project: requiredString('Project that owns the observation, from mem_get_observation or mem_search results'),
-      hard_delete: optionalBoolean('Remove the row permanently instead of tombstoning it'),
+      ids_to_delete: { type: 'array' as const, items: { type: 'integer' as const }, required: true as const, description: 'At least two distinct positive exact observation IDs to merge' },
+      new_title: requiredString('Non-empty consolidated survivor title'),
+      new_content: requiredString('Consolidated content; Engram appends provenance'),
+      expected_project: requiredString('Explicit canonical owner of every source, not a project override'),
+      type: optionalString('Optional survivor type; defaults to newest source'),
+      topic_key: optionalString('Optional explicit survivor topic key'),
+      confirm: optionalBoolean('Default false: preview without writes; confirm only the inspected exact plan'),
+      fingerprint: optionalString('Opaque preview fingerprint required with confirm=true'),
     },
     output: ENGRAM_OUTPUT,
     execute: async (args, exec) =>
-      deps.client.request(`/observations/${encodeURIComponent(String(args.id))}${queryString({ hard: args.hard_delete, expected_project: args.expected_project })}`, { method: 'DELETE', signal: exec.signal }),
+      deps.client.request('/observations/consolidate', {
+        method: 'POST',
+        signal: exec.signal,
+        body: {
+          ids_to_delete: args.ids_to_delete,
+          new_title: args.new_title,
+          new_content: redactText(args.new_content),
+          expected_project: args.expected_project,
+          type: args.type,
+          topic_key: args.topic_key,
+          confirm: args.confirm,
+          fingerprint: args.fingerprint,
+        },
+      }),
   }))
 
   add(defineTool({
@@ -485,6 +561,7 @@ export function registerTools(
       cwd: optionalString('Directory to inspect; defaults to this session\'s working directory'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const state = await sessionFor(exec, deps)
       const cwd = args.cwd ?? state.cwd
@@ -505,27 +582,74 @@ export function registerTools(
   add(defineTool({
     name: 'mem_list_projects',
     description: 'List every Engram project with its observation, session and prompt counts. Read-only discovery when the workspace resolves to an unfamiliar or empty project. This plugin\'s other tools always read the session\'s resolved project, so do not use this to switch scope.',
-    parameters: {},
+    parameters: {
+      org: optionalString('Filter by org — a free-text grouping axis orthogonal to scope; omit to apply no org filter'),
+    },
     output: ENGRAM_OUTPUT,
-    execute: async (_args, exec) => deps.client.request('/projects', { signal: exec.signal }),
+    isConcurrencySafe: () => true,
+    execute: async (args, exec) => deps.client.request(`/projects${queryString({ org: args.org?.trim() || undefined })}`, { signal: exec.signal }),
   }))
 
   add(defineTool({
     name: 'mem_judge',
-    description: 'Record a verdict on a pending memory conflict that Engram flagged.',
+    description: 'Record a verdict on one pending memory conflict relation. Get judgment_id from a pending conflict candidate; for several pending relations use mem_judge_many. Never invent a judgment_id, and leave unresolved conflicts pending.',
     parameters: {
-      judgment_id: requiredString('The relation judgment_id returned with a save response'),
+      judgment_id: requiredString('The pending relation judgment_id to judge'),
       relation: requiredString('Verdict: related | compatible | scoped | conflicts_with | supersedes | not_conflict'),
       reason: optionalString('Free-text explanation of the verdict'),
       evidence: optionalString('Supporting evidence'),
       confidence: optionalNumber('Confidence score 0.0..1.0'),
+      session_id: optionalString('Session id for provenance; defaults to this session'),
     },
     output: ENGRAM_OUTPUT,
     execute: async (args, exec) =>
       deps.client.request('/conflicts/judge', {
         method: 'POST',
         signal: exec.signal,
-        body: { judgment_id: args.judgment_id, relation: args.relation, reason: args.reason, evidence: args.evidence, confidence: args.confidence },
+        body: {
+          judgment_id: args.judgment_id,
+          relation: args.relation,
+          reason: args.reason,
+          evidence: args.evidence,
+          confidence: args.confidence,
+          session_id: args.session_id ?? (exec.agent === undefined ? undefined : deps.sessions.ensure(exec.agent).engramSessionId),
+        },
+      }),
+  }))
+
+  add(defineTool({
+    name: 'mem_judge_many',
+    description: 'Record 1..32 caller-authored conflict judgments in submitted order. Each item needs judgment_id and relation, with optional reason, evidence and confidence 0..1. Returns ordered outcomes; item errors do not stop later items. Never replay an uncertain batch.',
+    parameters: {
+      judgments: {
+        type: 'array' as const,
+        required: true as const,
+        description: 'Ordered judgments; each item needs judgment_id and relation',
+        items: {
+          type: 'object' as const,
+          additionalProperties: false,
+          properties: {
+            judgment_id: { type: 'string' as const, required: true as const, description: 'Pending relation judgment ID' },
+            relation: { type: 'string' as const, required: true as const, description: 'related | compatible | scoped | conflicts_with | supersedes | not_conflict' },
+            reason: { type: 'string' as const, description: 'Explanation of the verdict' },
+            evidence: { type: 'string' as const, description: 'Supporting evidence as JSON or text' },
+            confidence: { type: 'number' as const, description: 'Confidence score 0.0..1.0' },
+          },
+        },
+      },
+      session_id: optionalString('Optional shared provenance; replaces per-item provenance'),
+    },
+    output: ENGRAM_OUTPUT,
+    execute: async (args, exec) =>
+      deps.client.request('/conflicts/judge-many', {
+        method: 'POST',
+        signal: exec.signal,
+        body: {
+          judgments: args.judgments.map(judgment => ({ ...judgment, ...(judgment.reason === undefined ? {} : { reason: redactText(judgment.reason) }), ...(judgment.evidence === undefined ? {} : { evidence: redactText(judgment.evidence) }) })),
+          // Like MCP, omitted shared provenance stays omitted instead of
+          // defaulting to this session's identity.
+          session_id: args.session_id,
+        },
       }),
   }))
 
@@ -556,6 +680,7 @@ export function registerTools(
       check: optionalString('Optional diagnostic check code to run'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       const state = await sessionFor(exec, deps)
       // A request without a project is resolved by the Engram server against its own
@@ -575,6 +700,7 @@ export function registerTools(
       all_projects: optionalBoolean('List reviews across every project; explicit, for an ambiguous workspace'),
     },
     output: ENGRAM_OUTPUT,
+    isConcurrencySafe: args => args.action === 'list',
     execute: async (args, exec) => {
       const state = await sessionFor(exec, deps)
       if (args.action === 'list') {
@@ -623,5 +749,9 @@ export function registerTools(
       deps.client.request(`/observations/${encodeURIComponent(String(args.id))}/pin`, { method: 'DELETE', signal: exec.signal }),
   }))
 
+  const missing = runtimeContractToolNames.filter(name => !names.includes(name))
+  if (missing.length > 0) {
+    throw new Error(`Missing Engram tools required by the bundled HTTP runtime contract (${runtimeContractID}): ${missing.join(', ')}`)
+  }
   return names
 }

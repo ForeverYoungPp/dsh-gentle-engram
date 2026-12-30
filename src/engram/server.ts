@@ -29,6 +29,10 @@ import type { EngramClient, Logger } from './client.ts'
 export interface ServerManager {
   /** Ensure a server is answering, spawning one if needed and allowed. */
   ensure(): Promise<void>
+  /** Stop the child this manager spawned; an external server is left alone. */
+  dispose(): void
+  /** This machine's Engram instance id once read; undefined for an external URL. */
+  instanceId(): string | undefined
 }
 
 const STARTUP_POLL_MS = 100
@@ -70,7 +74,12 @@ function stopAbandonedChild(child: ChildProcess | undefined): void {
  * @param client - transport used for health probes.
  * @param logger - diagnostic sink.
  */
-export function createServerManager(config: EngramConfig, client: EngramClient, logger: Logger): ServerManager {
+export function createServerManager(
+  config: EngramConfig,
+  client: EngramClient,
+  logger: Logger,
+  signal?: AbortSignal,
+): ServerManager {
   let initialization: Promise<void> | undefined
   let startupFailures = 0
   let startupRetryAt = 0
@@ -84,6 +93,14 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
   }
 
   let localInstanceId: string | undefined
+  const unload = new AbortController()
+  const lifecycle = signal === undefined ? unload.signal : AbortSignal.any([signal, unload.signal])
+  let ownedChild: ChildProcess | undefined
+  let disposed = false
+
+  function cancelled(): boolean {
+    return disposed || lifecycle.aborted
+  }
 
   /**
    * This machine's Engram instance id, read once per process and cached like
@@ -120,14 +137,14 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
 
   async function waitForReadiness(signal: AbortSignal, deadline: number, expectedInstanceId: string): Promise<void> {
     while (Date.now() < deadline) {
-      if (signal.aborted) throw new Error(`Engram readiness wait for ${client.baseUrl} was cancelled`)
-      const health = await client.probeHealth(expectedInstanceId)
+      if (signal.aborted || cancelled()) throw new Error(`Engram readiness wait for ${client.baseUrl} was cancelled`)
+      const health = await client.probeHealth(expectedInstanceId, signal)
       if (health === 'ready') return
       // A foreign answer is a verdict, not a slow start: waiting would only
       // delay the same refusal until the deadline.
       if (health === 'foreign') throw new Error(`Engram server ownership mismatch at ${client.baseUrl}`)
       // The probe can outlive the abort, so re-check before sleeping again.
-      if (signal.aborted) throw new Error(`Engram readiness wait for ${client.baseUrl} was cancelled`)
+      if (signal.aborted || cancelled()) throw new Error(`Engram readiness wait for ${client.baseUrl} was cancelled`)
       await waitCancellable(STARTUP_POLL_MS, signal)
     }
     throw new Error(`Engram server at ${client.baseUrl} did not become ready before the startup timeout`)
@@ -149,10 +166,17 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
         child?.removeListener('error', onError)
         child?.removeListener('exit', onExit)
         if (error !== undefined) {
+          if (ownedChild === child) ownedChild = undefined
           stopAbandonedChild(child)
           rejectPromise(error)
           return
         }
+        if (cancelled()) {
+          stopAbandonedChild(child)
+          rejectPromise(new Error(`Engram server startup for ${client.baseUrl} was cancelled`))
+          return
+        }
+        ownedChild = child
         child?.unref()
         resolvePromise()
       }
@@ -179,7 +203,7 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
       child.once('error', onError)
       child.once('exit', onExit)
       child.once('spawn', () => {
-        void waitForReadiness(readiness.signal, deadline, expectedInstanceId).then(
+        void waitForReadiness(AbortSignal.any([readiness.signal, lifecycle]), deadline, expectedInstanceId).then(
           () => settle(),
           (error: unknown) => settle(error instanceof Error ? error : new Error(String(error))),
         )
@@ -192,9 +216,11 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
     // trusted as given; this is also the documented opt-out when the local
     // `instance-id` cannot be read.
     if (config.url !== undefined) return
+    if (cancelled()) throw new Error(`Engram server startup for ${client.baseUrl} was cancelled`)
     const deadline = Date.now() + config.startupTimeoutMs
     const instanceId = localInstanceIdWithin(deadline)
-    const health = await client.probeHealth(instanceId)
+    const health = await client.probeHealth(instanceId, lifecycle)
+    if (cancelled()) throw new Error(`Engram server startup for ${client.baseUrl} was cancelled`)
     if (health === 'ready') return
     if (health === 'foreign') throw new Error(`Engram server ownership mismatch at ${client.baseUrl}`)
 
@@ -211,7 +237,7 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
       if (health !== 'indeterminate') throw error
       const readiness = new AbortController()
       try {
-        await waitForReadiness(readiness.signal, deadline, instanceId)
+        await waitForReadiness(AbortSignal.any([readiness.signal, lifecycle]), deadline, instanceId)
       } catch {
         // The spawn failure is the actionable one; a readiness timeout only restates it.
         throw error
@@ -228,6 +254,7 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
    * failing session cannot spawn children without bound.
    */
   function sharedInitialization(): Promise<void> {
+    if (cancelled()) return Promise.reject(new Error(`Engram server startup for ${client.baseUrl} was cancelled`))
     if (initialization !== undefined) return initialization
     if (startupFailure !== undefined && Date.now() < startupRetryAt) return Promise.reject(startupFailure)
     initialization = initialize().then(
@@ -253,7 +280,7 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
   // failed restart from becoming a spawn storm.
   function recover(): Promise<boolean> {
     const generation = initializationGeneration
-    if (config.url !== undefined || generation === 0) return Promise.resolve(false)
+    if (cancelled() || config.url !== undefined || generation === 0) return Promise.resolve(false)
     const active = recoveryFlight
     if (active?.generation === generation) return active.promise
     if (recoveredGeneration === generation) return Promise.resolve(false)
@@ -269,12 +296,25 @@ export function createServerManager(config: EngramConfig, client: EngramClient, 
 
   return {
     async ensure(): Promise<void> {
+      if (cancelled()) throw new Error('Engram server manager is disposed')
       try {
         await sharedInitialization()
       } catch (error: unknown) {
         logger.warn(`engram server unavailable at ${client.baseUrl}: ${error instanceof Error ? error.message : String(error)}`)
         throw error
       }
+    },
+    dispose(): void {
+      if (disposed) return
+      disposed = true
+      unload.abort()
+      if (ownedChild !== undefined) {
+        stopAbandonedChild(ownedChild)
+        ownedChild = undefined
+      }
+    },
+    instanceId(): string | undefined {
+      return localInstanceId
     },
   }
 }

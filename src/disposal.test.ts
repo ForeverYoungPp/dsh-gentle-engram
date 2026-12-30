@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { test } from 'node:test'
 
@@ -6,6 +7,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 import { apply, Config } from './index.ts'
+
+const CONTRACT = JSON.parse(readFileSync(new URL('../runtime-contract.json', import.meta.url), 'utf8')) as Record<string, unknown>
 
 /**
  * The lifecycle guard for the session row.
@@ -36,6 +39,7 @@ async function stubServer(): Promise<{ readonly stub: Stub; readonly url: string
     calls.push(`${request.method ?? 'GET'} ${url.pathname}`)
     const body = (() => {
       if (url.pathname === '/project/current') return { project: 'demo', project_source: 'config' }
+      if (url.pathname === '/runtime-contract') return { ...CONTRACT, instance_id: '0123456789abcdef0123456789abcdef' }
       if (url.pathname.startsWith('/sessions/')) return { error: 'session not found' }
       if (url.pathname === '/sessions') return { id: 'session-a', status: 'created' }
       return { id: 1, status: 'saved' }
@@ -77,6 +81,10 @@ function createContext(serverUrl: string): FakeContext {
     on(event: string, listener: (payload: never) => unknown) {
       listeners.set(event, listener)
       return () => true
+    },
+    effect(execute: () => unknown) {
+      execute()
+      return () => {}
     },
     // The prompt contribution is not under test here, so the callback is not run.
     inject: () => ({ dispose: async () => {} }),
